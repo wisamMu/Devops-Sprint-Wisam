@@ -13,4 +13,4 @@ def home():
 
 @app.get("/health")
 def health():
-    return {"status": 1 / 0}
+    return {"status": "ok"}
