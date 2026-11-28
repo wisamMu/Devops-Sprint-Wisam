@@ -1,0 +1,54 @@
+name: day13 cd
+
+on:
+  push:
+    branches: [labs]
+    paths: ["day13/**"]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "SHA to deploy (rollback). Empty = latest commit"
+        required: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    env:
+      SHA: ${{ inputs.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: aws-actions/configure-aws-credentials@v6.3.0
+        with:
+          role-to-assume: ${{ secrets.DAY13_ROLE_ARN }}
+          aws-region: us-east-1
+          mask-aws-account-id: true
+
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2.1.7
+
+      - name: build and push (skip if this SHA is already in ECR)
+        run: |
+          IMAGE=${{ steps.ecr.outputs.registry }}/day13:$SHA
+          if ! aws ecr describe-images --repository-name day13 --image-ids imageTag="$SHA" > /dev/null 2>&1; then
+            docker build -t "$IMAGE" day13/app
+            docker push "$IMAGE"
+          fi
+
+      - name: deploy on the EC2 with SSM
+        run: |
+          ID=${{ vars.DAY13_INSTANCE_ID }}
+          IMAGE=${{ steps.ecr.outputs.registry }}/day13:$SHA
+          SCRIPT=https://raw.githubusercontent.com/${{ github.repository }}/$SHA/day13/deploy.sh
+          CMD=$(aws ssm send-command --instance-ids "$ID" --document-name AWS-RunShellScript \
+            --parameters "commands=[\"curl -fsSL $SCRIPT -o /tmp/deploy.sh && bash /tmp/deploy.sh $IMAGE\"]" \
+            --query Command.CommandId --output text)
+          aws ssm wait command-executed --command-id "$CMD" --instance-id "$ID" || true
+          aws ssm get-command-invocation --command-id "$CMD" --instance-id "$ID" \
+            --query '[Status, StandardOutputContent, StandardErrorContent]' --output text
+          STATUS=$(aws ssm get-command-invocation --command-id "$CMD" --instance-id "$ID" --query Status --output text)
+          [ "$STATUS" = "Success" ]
